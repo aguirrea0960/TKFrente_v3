@@ -100,11 +100,8 @@ public:
   bool pump_running = false; // Bomba en marcha confirmada (PS_ON_NO_WF)
   bool pump_fail = false;    // Bomba en falla de agua (PS_OFF_WF)
 
-  // Actualizar data de estados hacia HTTP o WS:
+  // Actualizar data de estados hacia HTTP o WS (solo lectura del backend):
   static void read(TankState &actualstate, JsonObject &root) {
-    // Actualizar datos desde el ESP32/ESP8266:
-    onIOUpdated(actualstate);
-    // Serial.println("Enviando JSON hacia WS o REST...");
     root["sov1_on"] = actualstate.sov1On;
     root["sov2_on"] = actualstate.sov2On;
     root["hl_on"] = actualstate.swhlvlOn;
@@ -184,36 +181,43 @@ public:
     // Serial.println("Leyendo JSON desde WS o REST...");
 
     boolean newState = root["cmd_fill"] | DEFAULT_STATE;
-    if (CheckValues(0, tkstate, newState))
+    if (CheckValues(0, tkstate, newState)) {
+      onIOUpdated(tkstate);
       return StateUpdateResult::CHANGED;
+    }
 
     newState = root["cmd_serv"] | DEFAULT_STATE;
-    if (CheckValues(1, tkstate, newState))
+    if (CheckValues(1, tkstate, newState)) {
+      onIOUpdated(tkstate);
       return StateUpdateResult::CHANGED;
+    }
 
     newState = root["cmd_rieg"] | DEFAULT_STATE;
-    if (CheckValues(2, tkstate, newState))
+    if (CheckValues(2, tkstate, newState)) {
+      onIOUpdated(tkstate);
       return StateUpdateResult::CHANGED;
+    }
 
     newState = root["cmd_rec50"] | DEFAULT_STATE;
-    if (CheckValues(3, tkstate, newState))
+    if (CheckValues(3, tkstate, newState)) {
+      onIOUpdated(tkstate);
       return StateUpdateResult::CHANGED;
+    }
 
     newState = root["cmd_rec25"] | DEFAULT_STATE;
-    if (CheckValues(4, tkstate, newState))
+    if (CheckValues(4, tkstate, newState)) {
+      onIOUpdated(tkstate);
       return StateUpdateResult::CHANGED;
+    }
 
     return resp;
   }
 
-  // Actualizar data de estado hacia el broker MQTT:
+  // Actualizar data de estado hacia el broker MQTT (solo lectura del backend):
   static void haRead(TankState &actualstate, JsonObject &root) {
     char levelStr[8] = "\0";
 
     sprintf(levelStr, "%5.2f", actualstate.Level);
-    // Serial.println("Enviando JSON MQTT...");
-    //  Actualizar datos desde el ESP32/ESP8266:
-    onIOUpdated(actualstate);
     root["sov1_on"] = actualstate.sov1On ? ON_STATE : OFF_STATE;
     root["sov2_on"] = actualstate.sov2On ? ON_STATE : OFF_STATE;
     root["hl_on"] = !actualstate.swhlvlOn ? ON_STATE : OFF_STATE;
@@ -239,15 +243,19 @@ public:
     String state = root["cmd_fill"];
     if (state != "") {
       newState = state.equals(ON_STATE); // Activar llenado?
-      if (CheckValues(0, tkstate, newState))
+      if (CheckValues(0, tkstate, newState)) {
+        onIOUpdated(tkstate);
         return StateUpdateResult::CHANGED;
+      }
     }
 
     String state2 = root["cmd_serv"];
     if (state2 != "") {
       newState = state2.equals(ON_STATE);
-      if (CheckValues(1, tkstate, newState))
+      if (CheckValues(1, tkstate, newState)) {
+        onIOUpdated(tkstate);
         return StateUpdateResult::CHANGED;
+      }
     }
 
     // Comando remoto de riego?
@@ -255,8 +263,10 @@ public:
     if (state3 != "") {
       newState = state3.equals(ON_STATE);
       // Regar jardin? : Debe estar abierta la valvula de servicio.
-      if (CheckValues(2, tkstate, newState))
+      if (CheckValues(2, tkstate, newState)) {
+        onIOUpdated(tkstate);
         return StateUpdateResult::CHANGED;
+      }
     }
 
     // Comando remoto de recirculación al 25% de apertura de valvula de
@@ -265,8 +275,10 @@ public:
     // parse new Service state
     if (state4 != "") {
       newState = state4.equals(ON_STATE);
-      if (CheckValues(3, tkstate, newState))
+      if (CheckValues(3, tkstate, newState)) {
+        onIOUpdated(tkstate);
         return StateUpdateResult::CHANGED;
+      }
     }
 
     // Comando remoto de recirculación al 50% de apertura de valvula de
@@ -275,8 +287,10 @@ public:
     // parse new Service state
     if (state5 != "") {
       newState = state5.equals(ON_STATE);
-      if (CheckValues(4, tkstate, newState))
+      if (CheckValues(4, tkstate, newState)) {
+        onIOUpdated(tkstate);
         return StateUpdateResult::CHANGED;
+      }
     }
 
     // Reset remoto?
@@ -284,8 +298,10 @@ public:
     //  Serial.printf("state: %s\r\n");
     if (state6 != "") {
       newState = state6.equals(ON_STATE); // Reset remoto del controlador?
-      if (CheckValues(5, tkstate, newState))
+      if (CheckValues(5, tkstate, newState)) {
+        onIOUpdated(tkstate);
         return StateUpdateResult::CHANGED;
+      }
     }
     return resp;
   }
@@ -552,6 +568,9 @@ public:
   void begin();
   uint8_t readRecIndex();
   bool readCmdServ();
+  bool readCmdRieg();
+  bool readSov2On();
+  void setTimeRemSilent(uint16_t seconds);
   bool isRecirculating() {
     return _state.cmdRec25 || _state.cmdRec50 || _state.tkstate == TS_REC_25 ||
            _state.tkstate == TS_REC_50 || _state.recIndex > 0;

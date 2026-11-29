@@ -162,3 +162,18 @@ pio run -e envESP32_C3L-WiFi -t buildfs
    - **Zona Horaria**: `America/Caracas` con formato POSIX `UNK4`, alineado con la definición del frontend (`TZ.tsx`).
 
 
+---
+
+## 8. Temporizador Autónomo de Riego y Desacoplamiento Backend-First (Noviembre 2026)
+
+1. **Control Autónomo de Temporización de Riego (`processIrrigationTimer` en `src/main.cpp`)**:
+   - Se movió el control de temporización de riego fuera de `IOMonitor()` hacia una función dedicada ejecutada directamente en `loop()` sobre reloj monotónico **`millis()`** (inmune a bloqueos de `pollPumpStatus()` y libre de deriva por ticks de 100 ms o underflow de `uint16_t`).
+   - Lee el comando autoritativo del backend (`tankStateService.readCmdRieg()`) en lugar de leer el pin físico con `digitalRead(_pinSOV2)`.
+   - Al cumplirse el tiempo (o el tope de seguridad absoluto), corta inmediatamente `_pinSOV2` por hardware (`OUT_OFF`) y actualiza `TankState` (`originId = "riego_timeout"`) sin depender de WiFi, MQTT ni WebSocket.
+   - Actualiza `state.time_rem` en RAM cada segundo (`setTimeRemSilent`) para que HTTP `/rest/devState`, WebSocket y MQTT consulten siempre el valor real sin disparar spam MQTT.
+2. **Validación de Límites Seguros de Riego (`TankSettingsService`)**:
+   - Se definieron `MIN_TANK_RIEG_TIME = 1` min y `MAX_TANK_RIEG_TIME = 60` min, aplicados tanto en `TankSettings::update()` como en `readRiegTime()` (protección ante `0` o corrupción en LittleFS).
+3. **Backend Independiente de Red y Serializadores Puros (`TankStateService` y `IOMonitor`)**:
+   - Se eliminó el envoltorio `if (WiFi.isConnected())` alrededor de `tankStateService.update()` en `IOMonitor()`, garantizando que todas las protecciones locales (`SOV2`, `HLS`/`SOV1`, `MV01`) operen siempre incluso sin WiFi.
+   - `TankState::read()` (HTTP/WS) y `TankState::haRead()` (MQTT) pasan a ser lectores puros sin efectos secundarios; `onIOUpdated()` se ejecuta únicamente en el backend (`update`, `haUpdate`, `onOutputsUpdated`).
+   - Inicialización explícita de `cmdrieg`, `cmdRec50`, `cmdRec25`, `cmdRst` y `time_rem` en `TankStateService::begin()`.

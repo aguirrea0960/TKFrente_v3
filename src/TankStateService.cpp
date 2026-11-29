@@ -78,12 +78,17 @@ void TankStateService::begin() {
   // Valores iniciales:
   _state.cmdfill = DEFAULT_STATE;
   _state.cmdsrv = DEFAULT_STATE;
+  _state.cmdrieg = DEFAULT_STATE;
+  _state.cmdRec50 = DEFAULT_STATE;
+  _state.cmdRec25 = DEFAULT_STATE;
+  _state.cmdRst = DEFAULT_STATE;
   _state.sov1On = DEFAULT_STATE; // Valvula solenoide de Llenado.
   _state.sov2On = DEFAULT_STATE; // Valvula solenoide de Riego.
   _state.Level = 255;
   _state.tkstate = TS_IDLE;
   _state.vsState = VS_INIT;
   _state.recIndex = 0;
+  _state.time_rem = 0;
   _state.time_vsoper = 0;
   _state.pump_online = false;
   _state.pump_running = false;
@@ -94,6 +99,7 @@ void TankStateService::begin() {
 
 // Actualizar puertos de salida discretos:
 void TankStateService::onOutputsUpdated() {
+  TankState::onIOUpdated(_state);
   digitalWrite(_pinSOV1, _state.sov1On ? OUT_ON : OUT_OFF);
   digitalWrite(_pinSOV2, _state.sov2On ? OUT_ON : OUT_OFF);
 #if defined(ESP32)
@@ -139,6 +145,17 @@ uint8_t TankStateService::readRecIndex() { return _state.recIndex; }
 
 // Leer comando de servicio actual.
 bool TankStateService::readCmdServ() { return _state.cmdsrv; }
+
+// Leer comando de riego actual (autoritativo del backend).
+bool TankStateService::readCmdRieg() { return _state.cmdrieg; }
+
+// Leer estado de válvula de riego SOV2 actual.
+bool TankStateService::readSov2On() { return _state.sov2On; }
+
+// Actualizar tiempo restante de riego en RAM sin disparar tráfico MQTT/WS.
+void TankStateService::setTimeRemSilent(uint16_t seconds) {
+  _state.time_rem = seconds;
+}
 
 /* / Ejemplo de como actualizar data MQTT desde el dispositivo usando MQTT
 publish: void TankStateService::updateMqttData() { DynamicJsonDocument doc(256);

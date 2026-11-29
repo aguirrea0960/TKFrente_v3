@@ -24,7 +24,14 @@ uint8_t TankSettingsService::readMin(){
 }
 
 uint8_t TankSettingsService::readRiegTime(){
-  return TankSettingsService::_state.rieg_time;
+  uint8_t val = TankSettingsService::_state.rieg_time;
+  if (val < MIN_TANK_RIEG_TIME) {
+    return MIN_TANK_RIEG_TIME;
+  }
+  if (val > MAX_TANK_RIEG_TIME) {
+    return MAX_TANK_RIEG_TIME;
+  }
+  return val;
 }
 
 uint8_t TankSettingsService::readVSOperTime(){

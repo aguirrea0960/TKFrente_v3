@@ -132,7 +132,6 @@ bool laststate_hls =
 bool laststate_vsOpen;
 bool laststate_vsClosed;
 bool dataUpdated;
-bool lastCmdRieg;
 
 // Supervisión de Bomba de Llenado:
 bool isPumpOnline = false;
@@ -190,15 +189,17 @@ uint8_t RestTime = 0;
 double distCalc = 0.0;
 uint8_t hlTime =
     0; // Tiempo para validar sensor de alto nivel en ticks de 100mS.
-uint8_t riegoCount = 0; // Contador de minutos restantes de riego..
 uint8_t vsTimeSegFin = 0;
 uint8_t vsInitTime =
     10; // Retardo de 1 segundo para que la valvula venza la inercia.
 uint8_t recircIndex = 0; // Indice de recirculacion activo.
-uint16_t riegoTime =
-    0; // Contador local para calcular minutos en ticks de 100mS
-uint16_t TimeSeg = 0;
 uint16_t vsOperTime = 0;
+
+// Control autónomo de temporización de riego (100% backend, reloj millis()):
+bool riegoActive = false;
+uint32_t riegoStartMs = 0;
+uint32_t riegoDurationMs = 0;
+uint16_t riegoTimeRemSeg = 0;
 
 // Leer parametros de tiempo de apertura/cierre:
 void GetOperTimeParams() {
@@ -505,6 +506,71 @@ void checkAndStartPumpOnService() {
   }
 }
 
+// Control autónomo de temporización de riego (100% backend, independiente de
+// WiFi, MQTT, HTTP o WebSocket y basado en reloj monotónico millis()):
+void processIrrigationTimer() {
+  bool cmdRieg = tankStateService.readCmdRieg();
+  uint32_t nowMs = millis();
+
+  if (cmdRieg) {
+    if (!riegoActive) {
+      // Flanco de inicio de riego: cargar duración validada (1..MAX_TANK_RIEG_TIME min)
+      uint8_t mins = tankSettingsService.readRiegTime();
+      riegoDurationMs = (uint32_t)mins * 60000UL;
+      riegoStartMs = nowMs;
+      riegoActive = true;
+      riegoTimeRemSeg = (uint16_t)mins * 60;
+      tankStateService.setTimeRemSilent(riegoTimeRemSeg);
+      DiagnosticsService::log("RIEGO: Iniciado por %u min (%u s)", mins,
+                              riegoTimeRemSeg);
+    } else {
+      // Garantía de tope máximo absoluto en caso de corrupción de memoria
+      const uint32_t hardMaxMs = (uint32_t)MAX_TANK_RIEG_TIME * 60000UL;
+      if (riegoDurationMs == 0 || riegoDurationMs > hardMaxMs) {
+        riegoDurationMs = hardMaxMs;
+      }
+
+      uint32_t elapsedMs = nowMs - riegoStartMs;
+      if (elapsedMs >= riegoDurationMs) {
+        // Corte inmediato a nivel de hardware (fail-safe) antes de actualizar estado
+        digitalWrite(tankStateService._pinSOV2, OUT_OFF);
+        riegoActive = false;
+        riegoTimeRemSeg = 0;
+        DiagnosticsService::log("RIEGO: Tiempo cumplido (%lu s). SOV2 OFF",
+                                (unsigned long)(elapsedMs / 1000UL));
+        tankStateService.update(
+            [&](TankState &state) {
+              state.cmdrieg = false;
+              state.sov2On = false;
+              state.time_rem = 0;
+              state.onIOUpdated(state);
+              return StateUpdateResult::CHANGED;
+            },
+            "riego_timeout");
+      } else {
+        uint32_t remMs = riegoDurationMs - elapsedMs;
+        uint16_t remSeg = (uint16_t)((remMs + 999UL) / 1000UL);
+        if (remSeg != riegoTimeRemSeg) {
+          riegoTimeRemSeg = remSeg;
+          tankStateService.setTimeRemSilent(riegoTimeRemSeg);
+        }
+      }
+    }
+  } else {
+    if (riegoActive) {
+      DiagnosticsService::log("RIEGO: Detenido manualmente (restaban %u s)",
+                              riegoTimeRemSeg);
+      riegoActive = false;
+      digitalWrite(tankStateService._pinSOV2, OUT_OFF);
+    }
+    uint16_t configuredSeg = (uint16_t)tankSettingsService.readRiegTime() * 60;
+    if (riegoTimeRemSeg != configuredSeg) {
+      riegoTimeRemSeg = configuredSeg;
+      tankStateService.setTimeRemSilent(riegoTimeRemSeg);
+    }
+  }
+}
+
 // Monitoreo de Sensores del Tanque: (originId = "tank")
 // Esta tarea se ejecuta periódicamente cada 100mS.
 void IOMonitor(boolean forceUpdate) {
@@ -540,27 +606,6 @@ void IOMonitor(boolean forceUpdate) {
   vslsState =
       laststate_vsOpen + 2 * laststate_vsClosed; // Calcular estado funcional de
                                                  // valvula de servicio.
-
-  // Estamos regando??
-  // Si es asi, contabilizar el tiempo de riego restante.
-  lastCmdRieg = digitalRead(tankStateService._pinSOV2);
-
-  // Control de tiempo de riego remanente cuando estamos regando el jardin:
-  // ----------------------------------------------------------------------
-  if (lastCmdRieg) {
-    if (--riegoTime == 0) {
-      lastCmdRieg = false;
-    }
-    // Paso un segundo?
-    if (riegoTime % 10 == 0)
-      TimeSeg = riegoTime / 10;
-  } else {
-    // Leer tiempo de riego configurado en minutos.
-    riegoCount = tankSettingsService.readRiegTime();
-    riegoTime = 600 * riegoCount; // En ticks de 100mS.
-    TimeSeg = riegoTime / 10;     // En ticks de 1 seg.
-  }
-  // ----------------------------------------------------------------------
 
   // --------------------------------------------------------------------------------------------
   //  Control de accionamiento durante la operacion de valvula motorizada
@@ -675,101 +720,87 @@ void IOMonitor(boolean forceUpdate) {
     fillWatchdogTicks = 0;
   }
 
-  // reportar cambios de estado desde el BackEND/Proceso, solo si la red esta
-  // conectada.
-  if (WiFi.isConnected()) {
-    // Enviar estados del tanque, a menos que haya algun cambio.
+  // Actualizar estado del backend de forma autónoma (independiente de WiFi).
+  // MqttPub y WebSocketTx verifican internamente su conectividad antes de enviar.
+  // Calcular estado efectivo de válvula de servicio:
+  uint8_t effectiveVsState = vslsState;
+  if (vslsState == VS_MOVING && !vsmotorOn &&
+      (recircIndex > 0 || tankStateService.isRecirculating())) {
+    effectiveVsState = VS_RECIRC; // 4: Apertura parcial fija de recirculación
+  }
 
-    // --------------------------------------------------------------------------------------------------------------------
-    // Nota sobre la siguiente funcion Lambda (solo en C++11): El uso de esta
-    // sintaxis significa que se obtienen todos los valores de cada variable
-    // externa de la clase TankState por referencia, dentro del contexto actual
-    // de la función Labda. en este caso, TankState es una clase global para
-    // main.cpp
-    // --------------------------------------------------------------------------------------------------------------------
+  tankStateService.update(
+      [&](TankState &state) {
+        static uint8_t lastReportedState = 255;
+        static uint8_t lastReportedVsState = 255;
+        static uint8_t lastReportedLevelState = 255;
+        static bool lastReportedSov1 = false;
+        static bool lastReportedSov2 = false;
+        static bool lastReportedVsMot = false;
+        static bool lastReportedCmdFill = false;
+        static bool lastReportedCmdRieg = false;
+        static bool lastReportedPumpOnline = false;
+        static bool lastReportedPumpRunning = false;
+        static bool lastReportedPumpFail = false;
 
-    // Calcular estado efectivo de válvula de servicio:
-    uint8_t effectiveVsState = vslsState;
-    if (vslsState == VS_MOVING && !vsmotorOn &&
-        (recircIndex > 0 || tankStateService.isRecirculating())) {
-      effectiveVsState = VS_RECIRC; // 4: Apertura parcial fija de recirculación
-    }
+        // Detección estricta de cambios reales (evita ráfagas y spam continuo
+        // de MQTT/WS):
+        bool levelStateChanged = (levelState != lastReportedLevelState);
+        bool analogChanged =
+            (fabs(distCalc - state.Level) >=
+             1.0); // Banda muerta de 1.0% para ruido ultrasónico
+        bool vsStateChanged = (effectiveVsState != lastReportedVsState);
+        bool cmdFillChanged = (state.cmdfill != lastReportedCmdFill);
+        bool cmdRiegChanged = (state.cmdrieg != lastReportedCmdRieg);
+        bool valveChanged = (state.sov1On != lastReportedSov1 ||
+                             state.sov2On != lastReportedSov2 ||
+                             vsmotorOn != lastReportedVsMot);
+        bool pumpChanged = (isPumpOnline != lastReportedPumpOnline ||
+                            isPumpRunning != lastReportedPumpRunning ||
+                            isPumpFail != lastReportedPumpFail);
 
-    tankStateService.update(
-        [&](TankState &state) {
-          static uint8_t lastReportedState = 255;
-          static uint8_t lastReportedVsState = 255;
-          static uint8_t lastReportedLevelState = 255;
-          static bool lastReportedSov1 = false;
-          static bool lastReportedSov2 = false;
-          static bool lastReportedVsMot = false;
-          static bool lastReportedCmdFill = false;
-          static bool lastReportedCmdRieg = false;
-          static bool lastReportedPumpOnline = false;
-          static bool lastReportedPumpRunning = false;
-          static bool lastReportedPumpFail = false;
+        if (!forceUpdate && !levelStateChanged && !analogChanged &&
+            !vsStateChanged && !cmdFillChanged && !cmdRiegChanged &&
+            !valveChanged && !pumpChanged &&
+            (state.tkstate == lastReportedState)) {
+          dataUpdated = false;
+          return StateUpdateResult::UNCHANGED; // Cero paquetes si el hardware
+                                               // no cambia
+        }
 
-          // Detección estricta de cambios reales (evita ráfagas y spam continuo
-          // de MQTT/WS):
-          bool levelStateChanged = (levelState != lastReportedLevelState);
-          bool analogChanged =
-              (fabs(distCalc - state.Level) >=
-               1.0); // Banda muerta de 1.0% para ruido ultrasónico
-          bool vsStateChanged = (effectiveVsState != lastReportedVsState);
-          bool cmdFillChanged = (state.cmdfill != lastReportedCmdFill);
-          bool cmdRiegChanged = (lastCmdRieg != lastReportedCmdRieg);
-          bool valveChanged = (state.sov1On != lastReportedSov1 ||
-                               state.sov2On != lastReportedSov2 ||
-                               vsmotorOn != lastReportedVsMot);
-          bool pumpChanged = (isPumpOnline != lastReportedPumpOnline ||
-                              isPumpRunning != lastReportedPumpRunning ||
-                              isPumpFail != lastReportedPumpFail);
+        if (state.cmdfill != lastReportedCmdFill) {
+          setNvFillingFlag(state.cmdfill);
+        }
 
-          if (!forceUpdate && !levelStateChanged && !analogChanged &&
-              !vsStateChanged && !cmdFillChanged && !cmdRiegChanged &&
-              !valveChanged && !pumpChanged &&
-              (state.tkstate == lastReportedState)) {
-            dataUpdated = false;
-            return StateUpdateResult::UNCHANGED; // Cero paquetes si el hardware
-                                                 // no cambia
-          }
+        state.swhlvlOn = laststate_hls;
+        state.Level = distCalc;
+        state.levelstate = levelState;
+        state.vsState = effectiveVsState;
+        state.time_rem = riegoTimeRemSeg;
+        state.time_vsoper = vsTimeSegFin;
+        state.vsMotOn = vsmotorOn;
+        state.pump_online = isPumpOnline;
+        state.pump_running = isPumpRunning;
+        state.pump_fail = isPumpFail;
+        state.dataupdate = false;
+        state.onIOUpdated(state);
 
-          if (state.cmdfill != lastReportedCmdFill) {
-            setNvFillingFlag(state.cmdfill);
-          }
-
-          state.swhlvlOn = laststate_hls;
-          state.Level = distCalc;
-          state.levelstate = levelState;
-          state.vsState = effectiveVsState;
-          state.cmdrieg = lastCmdRieg;
-          state.time_rem = TimeSeg;
-          state.time_vsoper = vsTimeSegFin;
-          state.vsMotOn = vsmotorOn;
-          state.pump_online = isPumpOnline;
-          state.pump_running = isPumpRunning;
-          state.pump_fail = isPumpFail;
-          state.dataupdate = false;
-          state.onIOUpdated(state);
-
-          // Guardar snapshot de estados reportados:
-          lastReportedState = state.tkstate;
-          lastReportedVsState = state.vsState;
-          lastReportedLevelState = levelState;
-          lastReportedSov1 = state.sov1On;
-          lastReportedSov2 = state.sov2On;
-          lastReportedVsMot = vsmotorOn;
-          lastReportedCmdFill = state.cmdfill;
-          lastReportedCmdRieg = lastCmdRieg;
-          lastReportedPumpOnline = isPumpOnline;
-          lastReportedPumpRunning = isPumpRunning;
-          lastReportedPumpFail = isPumpFail;
-          dataUpdated = true;
-          return StateUpdateResult::CHANGED;
-        },
-        "tank");
-  } else
-    DiagnosticsService::log("WiFi: Desconectado...");
+        // Guardar snapshot de estados reportados:
+        lastReportedState = state.tkstate;
+        lastReportedVsState = state.vsState;
+        lastReportedLevelState = levelState;
+        lastReportedSov1 = state.sov1On;
+        lastReportedSov2 = state.sov2On;
+        lastReportedVsMot = vsmotorOn;
+        lastReportedCmdFill = state.cmdfill;
+        lastReportedCmdRieg = state.cmdrieg;
+        lastReportedPumpOnline = isPumpOnline;
+        lastReportedPumpRunning = isPumpRunning;
+        lastReportedPumpFail = isPumpFail;
+        dataUpdated = true;
+        return StateUpdateResult::CHANGED;
+      },
+      "tank");
 }
 
 // Message reading from sensor using RS232/RS485:
@@ -927,6 +958,8 @@ void setup() {
 
   // leer tiempo de operacion 100% abierto o cerrado en segundos.
   vsTimeSegFin = tankSettingsService.readVSOperTime();
+  riegoTimeRemSeg = (uint16_t)tankSettingsService.readRiegTime() * 60;
+  tankStateService.setTimeRemSilent(riegoTimeRemSeg);
 
   // Manejador de cambios de estado del Sistema:
   update_handler_id_t myUpdateHandler =
@@ -972,6 +1005,9 @@ void loop() {
   // Validación diferida de reanudación de llenado tras reinicio (esperando a la
   // bomba):
   checkNvFillRecovery();
+
+  // Temporizador autónomo de riego (100% backend, reloj real millis()):
+  processIrrigationTimer();
 
   // Muestreo de Sensores cada 100mS y se reporta si y solo si hay algun cambio:
   if (millis() - Timer >= 100) {
