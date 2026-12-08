@@ -177,40 +177,49 @@ public:
   // Los estados a actualizar por aca solo los comandos provenientes desde HTTP
   // o WS.
   static StateUpdateResult update(JsonObject &root, TankState &tkstate) {
-    StateUpdateResult resp = StateUpdateResult::UNCHANGED;
-    // Serial.println("Leyendo JSON desde WS o REST...");
+    bool changed = false;
 
-    boolean newState = root["cmd_fill"] | DEFAULT_STATE;
-    if (CheckValues(0, tkstate, newState)) {
+    if (root.containsKey("cmd_fill")) {
+      boolean newState = root["cmd_fill"] | DEFAULT_STATE;
+      if (CheckValues(0, tkstate, newState)) {
+        changed = true;
+      }
+    }
+
+    if (root.containsKey("cmd_serv")) {
+      boolean newState = root["cmd_serv"] | DEFAULT_STATE;
+      if (CheckValues(1, tkstate, newState)) {
+        changed = true;
+      }
+    }
+
+    if (root.containsKey("cmd_rieg")) {
+      boolean newState = root["cmd_rieg"] | DEFAULT_STATE;
+      if (CheckValues(2, tkstate, newState)) {
+        changed = true;
+      }
+    }
+
+    if (root.containsKey("cmd_rec50")) {
+      boolean newState = root["cmd_rec50"] | DEFAULT_STATE;
+      if (CheckValues(3, tkstate, newState)) {
+        changed = true;
+      }
+    }
+
+    if (root.containsKey("cmd_rec25")) {
+      boolean newState = root["cmd_rec25"] | DEFAULT_STATE;
+      if (CheckValues(4, tkstate, newState)) {
+        changed = true;
+      }
+    }
+
+    if (changed) {
       onIOUpdated(tkstate);
       return StateUpdateResult::CHANGED;
     }
 
-    newState = root["cmd_serv"] | DEFAULT_STATE;
-    if (CheckValues(1, tkstate, newState)) {
-      onIOUpdated(tkstate);
-      return StateUpdateResult::CHANGED;
-    }
-
-    newState = root["cmd_rieg"] | DEFAULT_STATE;
-    if (CheckValues(2, tkstate, newState)) {
-      onIOUpdated(tkstate);
-      return StateUpdateResult::CHANGED;
-    }
-
-    newState = root["cmd_rec50"] | DEFAULT_STATE;
-    if (CheckValues(3, tkstate, newState)) {
-      onIOUpdated(tkstate);
-      return StateUpdateResult::CHANGED;
-    }
-
-    newState = root["cmd_rec25"] | DEFAULT_STATE;
-    if (CheckValues(4, tkstate, newState)) {
-      onIOUpdated(tkstate);
-      return StateUpdateResult::CHANGED;
-    }
-
-    return resp;
+    return StateUpdateResult::UNCHANGED;
   }
 
   // Actualizar data de estado hacia el broker MQTT (solo lectura del backend):
@@ -235,75 +244,81 @@ public:
 
   // Actualizar data de estado desde Broker MQTT:
   static StateUpdateResult haUpdate(JsonObject &root, TankState &tkstate) {
-    StateUpdateResult resp = StateUpdateResult::UNCHANGED;
+    bool changed = false;
     boolean newState = false;
-    // Serial.println("Leyendo JSON MQTT...");
 
     // parse new Fill state
-    String state = root["cmd_fill"];
-    if (state != "") {
-      newState = state.equals(ON_STATE); // Activar llenado?
-      if (CheckValues(0, tkstate, newState)) {
-        onIOUpdated(tkstate);
-        return StateUpdateResult::CHANGED;
+    if (root.containsKey("cmd_fill")) {
+      String state = root["cmd_fill"] | "";
+      if (state.length() > 0) {
+        newState = state.equals(ON_STATE); // Activar llenado?
+        if (CheckValues(0, tkstate, newState)) {
+          changed = true;
+        }
       }
     }
 
-    String state2 = root["cmd_serv"];
-    if (state2 != "") {
-      newState = state2.equals(ON_STATE);
-      if (CheckValues(1, tkstate, newState)) {
-        onIOUpdated(tkstate);
-        return StateUpdateResult::CHANGED;
+    if (root.containsKey("cmd_serv")) {
+      String state2 = root["cmd_serv"] | "";
+      if (state2.length() > 0) {
+        newState = state2.equals(ON_STATE);
+        if (CheckValues(1, tkstate, newState)) {
+          changed = true;
+        }
       }
     }
 
     // Comando remoto de riego?
-    String state3 = root["cmd_rieg"];
-    if (state3 != "") {
-      newState = state3.equals(ON_STATE);
-      // Regar jardin? : Debe estar abierta la valvula de servicio.
-      if (CheckValues(2, tkstate, newState)) {
-        onIOUpdated(tkstate);
-        return StateUpdateResult::CHANGED;
+    if (root.containsKey("cmd_rieg")) {
+      String state3 = root["cmd_rieg"] | "";
+      if (state3.length() > 0) {
+        newState = state3.equals(ON_STATE);
+        if (CheckValues(2, tkstate, newState)) {
+          changed = true;
+        }
       }
     }
 
     // Comando remoto de recirculación al 25% de apertura de valvula de
     // servicio?
-    String state4 = root["cmd_rec25"];
-    // parse new Service state
-    if (state4 != "") {
-      newState = state4.equals(ON_STATE);
-      if (CheckValues(3, tkstate, newState)) {
-        onIOUpdated(tkstate);
-        return StateUpdateResult::CHANGED;
+    if (root.containsKey("cmd_rec25")) {
+      String state4 = root["cmd_rec25"] | "";
+      if (state4.length() > 0) {
+        newState = state4.equals(ON_STATE);
+        if (CheckValues(3, tkstate, newState)) {
+          changed = true;
+        }
       }
     }
 
     // Comando remoto de recirculación al 50% de apertura de valvula de
     // servicio?
-    String state5 = root["cmd_rec50"];
-    // parse new Service state
-    if (state5 != "") {
-      newState = state5.equals(ON_STATE);
-      if (CheckValues(4, tkstate, newState)) {
-        onIOUpdated(tkstate);
-        return StateUpdateResult::CHANGED;
+    if (root.containsKey("cmd_rec50")) {
+      String state5 = root["cmd_rec50"] | "";
+      if (state5.length() > 0) {
+        newState = state5.equals(ON_STATE);
+        if (CheckValues(4, tkstate, newState)) {
+          changed = true;
+        }
       }
     }
 
     // Reset remoto?
-    String state6 = root["cmd_rst"];
-    //  Serial.printf("state: %s\r\n");
-    if (state6 != "") {
-      newState = state6.equals(ON_STATE); // Reset remoto del controlador?
-      if (CheckValues(5, tkstate, newState)) {
-        onIOUpdated(tkstate);
-        return StateUpdateResult::CHANGED;
+    if (root.containsKey("cmd_rst")) {
+      String state6 = root["cmd_rst"] | "";
+      if (state6.length() > 0) {
+        newState = state6.equals(ON_STATE); // Reset remoto del controlador?
+        if (CheckValues(5, tkstate, newState)) {
+          changed = true;
+        }
       }
     }
-    return resp;
+
+    if (changed) {
+      onIOUpdated(tkstate);
+      return StateUpdateResult::CHANGED;
+    }
+    return StateUpdateResult::UNCHANGED;
   }
 
   // Actualizar estados del tanque:
@@ -567,6 +582,7 @@ public:
                    TankMqttSettingsService *tankMqttSettingsService);
   void begin();
   uint8_t readRecIndex();
+  bool readCmdFill() { return _state.cmdfill; }
   bool readCmdServ();
   bool readCmdRieg();
   bool readSov2On();

@@ -3,6 +3,7 @@
 
 #include <StatefulService.h>
 #include <AsyncMqttClient.h>
+#include <DiagnosticsService.h>
 
 #define MQTT_ORIGIN_ID "mqtt"
 
@@ -121,7 +122,7 @@ class MqttSub : virtual public MqttConnector<T> {
 
   void subscribe() {
     if (_subTopic.length() > 0) {
-      MqttConnector<T>::_mqttClient->subscribe(_subTopic.c_str(), 2);
+      MqttConnector<T>::_mqttClient->subscribe(_subTopic.c_str(), 0);
     }
   }
 
@@ -133,6 +134,14 @@ class MqttSub : virtual public MqttConnector<T> {
                      size_t total) {
     // we only care about the topic we are watching in this class
     if (strcmp(_subTopic.c_str(), topic)) {
+      return;
+    }
+
+    // Ignorar mensajes retenidos en tópicos de comando (evita que un comando
+    // viejo en el broker cancele el llenado al arrancar o reconectar MQTT)
+    if (properties.retain) {
+      DiagnosticsService::log("MQTT: Ignorado y limpiado msg retenido");
+      MqttConnector<T>::_mqttClient->publish(_subTopic.c_str(), 0, true, "", 0);
       return;
     }
 

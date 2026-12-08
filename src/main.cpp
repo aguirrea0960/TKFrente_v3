@@ -30,9 +30,38 @@ bool getNvFillingFlag() {
   }
   return val;
 }
+
+uint32_t incrementNvBootCount() {
+  uint32_t cnt = 0;
+  if (nvPrefs.begin("tk_nv", false)) {
+    cnt = nvPrefs.getUInt("boots", 0) + 1;
+    nvPrefs.putUInt("boots", cnt);
+    nvPrefs.end();
+  }
+  return cnt;
+}
+
+void setNvLastCutReason(const char *reason) {
+  if (nvPrefs.begin("tk_nv", false)) {
+    nvPrefs.putString("last_cut", reason);
+    nvPrefs.end();
+  }
+}
+
+String getNvLastCutReason() {
+  String val = "Ninguno";
+  if (nvPrefs.begin("tk_nv", true)) {
+    val = nvPrefs.getString("last_cut", "Ninguno");
+    nvPrefs.end();
+  }
+  return val;
+}
 #else
 void setNvFillingFlag(bool active) {}
 bool getNvFillingFlag() { return false; }
+uint32_t incrementNvBootCount() { return 0; }
+void setNvLastCutReason(const char *reason) {}
+String getNvLastCutReason() { return "N/A"; }
 #endif
 
 // SoftwareSerial is only needed on ESP8266
@@ -141,10 +170,9 @@ uint32_t lastPumpPollTime = 0;
 const uint32_t PUMP_POLL_INTERVAL_MS = 3000; // Sondeo cada 3 segundos
 
 // Variables para reanudación segura de llenado tras reinicio / corte de AC:
-bool pendingNvFillRecovery = false;
-uint32_t nvRecoveryStartTime = 0;
-const uint32_t NV_RECOVERY_TIMEOUT_MS =
-    20000; // 20s de espera máxima para confirmación de Bomba
+// (La supervisión de 60s en IOMonitor valida flujo de bomba o alza de nivel
+// +0.5% inmediatamente después de reabrir SOV1 al arranque, evitando que el
+// PressControl detenga la bomba mientras el ESP32 reconecta WiFi.)
 
 // Watchdog de seguridad de llenado continuo (40 minutos en ticks de 100ms):
 uint32_t fillWatchdogTicks = 0;
@@ -153,6 +181,12 @@ const uint32_t FILL_MAX_TICKS = 24000; // 40 min * 60 s * 10 ticks/s
 // Temporizador de protección contra falla de agua durante llenado (en ticks de
 // 100ms):
 uint32_t waterFailTicks = 0;
+const double FILL_MIN_LEVEL_RISE_PCT =
+    0.5; // Incremento mínimo de nivel (+0.5%) para confirmar trasvase/gravedad
+const uint16_t FILL_LEVEL_FALLBACK_MIN_SEG =
+    60; // Ventana mínima de 1 minuto para corroborar incremento de nivel
+bool fillSupervisionInit = false;
+double fillRefLevel = 0.0;
 
 // Estados para la gestión de arranque de bomba al servir agua en Lazo Cerrado:
 enum ServicePumpStep {
@@ -185,6 +219,9 @@ bool sensorOK = false;
 bool vsmotorOn;
 uint8_t MinLevel = 147, MaxLevel = 27;
 uint16_t distance = 0;
+double distanceCm = 0.0;
+bool levelSensorFresh = false;
+uint32_t lastValidLevelMs = 0;
 uint8_t RestTime = 0;
 double distCalc = 0.0;
 uint8_t hlTime =
@@ -308,8 +345,15 @@ void pollPumpStatus() {
   }
 
   static int pumpFailStreak = 0;
+  static bool prevPumpOnline = false;
+  static bool prevPumpRunning = false;
+  static bool prevPumpFail = false;
+
   WiFiClient client;
   HTTPClient http;
+#ifdef ESP32
+  http.setConnectTimeout(400); // Evitar bloqueo del loop si la bomba pierde AC
+#endif
   http.setTimeout(400); // 400ms para evitar bloqueo del loop
   String url = "http://" + host + "/rest/devState";
   http.begin(client, url);
@@ -353,52 +397,20 @@ void pollPumpStatus() {
     }
   }
   http.end();
+
+  if (isPumpOnline != prevPumpOnline || isPumpRunning != prevPumpRunning ||
+      isPumpFail != prevPumpFail) {
+    DiagnosticsService::log("Bomba: on=%d run=%d fail=%d (http=%d)",
+                            isPumpOnline, isPumpRunning, isPumpFail, code);
+    prevPumpOnline = isPumpOnline;
+    prevPumpRunning = isPumpRunning;
+    prevPumpFail = isPumpFail;
+  }
 }
 
-// Validación diferida de reanudación de llenado tras arranque:
-void checkNvFillRecovery() {
-  if (!pendingNvFillRecovery)
-    return;
-
-  // Timeout si no hubo respuesta de la bomba en 20 segundos:
-  if (millis() - nvRecoveryStartTime > NV_RECOVERY_TIMEOUT_MS) {
-    DiagnosticsService::log("NV: Timeout 20s confirmacion bomba");
-    pendingNvFillRecovery = false;
-    setNvFillingFlag(false);
-    return;
-  }
-
-  // Esperar a que la bomba haya respondido al menos una vez (enlace activo):
-  if (!isPumpOnline) {
-    return;
-  }
-
-  // Si la bomba está online y confirmada en marcha sin fallas:
-  if (isPumpRunning && !isPumpFail) {
-    bool isNormalLevel = digitalRead(tankStateService._pinHLS) ^
-                         tankSettingsService.readHLS_InvFlag();
-    if (isNormalLevel) {
-      DiagnosticsService::log("NV: Bomba confirmada OK, reanudando llenado");
-      tankStateService.update(
-          [&](TankState &state) {
-            state.cmdfill = true;
-            state.sov1On = true;
-            state.tkstate = TS_FILL;
-            return StateUpdateResult::CHANGED;
-          },
-          "nv_pump_confirmed");
-    } else {
-      DiagnosticsService::log("NV: Tanque lleno (HLS), anular reanudacion");
-      setNvFillingFlag(false);
-    }
-  } else {
-    // La bomba respondió pero está apagada o con falla activa:
-    DiagnosticsService::log("NV: Bomba inactiva/falla (r=%d, f=%d)", isPumpRunning, isPumpFail);
-    setNvFillingFlag(false);
-  }
-
-  pendingNvFillRecovery = false;
-}
+// (Reanudación de llenado tras reinicio se ejecuta inmediatamente en setup()
+// para evitar que el PressControl apague la bomba por cierre temporal de SOV1;
+// la protección de 60s en IOMonitor valida el flujo o alza de nivel +0.5%.)
 
 // Gestión de arranque de bomba en Lazo Cerrado al servir agua a la casa:
 void checkAndStartPumpOnService() {
@@ -585,6 +597,12 @@ void IOMonitor(boolean forceUpdate) {
   // Hay alto nivel validado?
   if (!hls_tempState) {
     if (++hlTime == SENSOR_HLD_VALID_TIME) {
+      if (laststate_hls) {
+        DiagnosticsService::log("HLS: Alto nivel validado (5s) -> LLENO");
+        if (digitalRead(tankStateService._pinSOV1)) {
+          setNvLastCutReason("Sensor HLS (Tanque lleno)");
+        }
+      }
       laststate_hls = hls_tempState; // Leer estado de Alto nivel.(TANQUE LLENO)
     }
   } else {
@@ -656,55 +674,85 @@ void IOMonitor(boolean forceUpdate) {
   // ----------------------------------------------------------------------------------------
 
   // ----------------------------------------------------------------------------------------
-  // Supervisión y Protección de Llenado con Inhibición por Flujo Estable:
+  // Supervisión y Protección de Llenado (Flujo Bomba + Respaldo Nivel +0.5%):
   // ----------------------------------------------------------------------------------------
   bool isFillingActive = digitalRead(tankStateService._pinSOV1);
   if (isFillingActive) {
     // La protección contra falta de agua SOLO aplica a LLENADO ORDINARIO.
-    // Si el usuario está ejecutando una RECIRCULACIÓN (purga o cebado con MV01
-    // al 25% o 50%), la bomba suele reportar falta de flujo mientras se purga
-    // el aire; la protección se INHIBE totalmente durante la recirculación para
-    // no cancelar el cebado.
+    // Durante RECIRCULACIÓN (purga o cebado con MV01 al 25% o 50%), la
+    // protección se INHIBE totalmente para no cancelar el cebado.
     bool isRecircActive =
         tankStateService.isRecirculating() || (recircIndex > 0);
-    bool pumpWaterFailure = isPumpOnline && isPumpFail && !isRecircActive;
 
-    if (pumpWaterFailure) {
-      waterFailTicks++;
-      uint32_t maxWaterFailTicks =
-          (uint32_t)tankSettingsService.readWaterFailTime() *
-          10; // Ticks de 100ms
+    if (!fillSupervisionInit) {
+      fillRefLevel = distCalc;
+      fillSupervisionInit = true;
+    }
 
-      // Alarma periódica por serial cada 5 segundos:
-      if (waterFailTicks % 50 == 0) {
-        DiagnosticsService::log("ALARMA: Falta agua llenado (%u/%u s)",
-                      waterFailTicks / 10,
-                      tankSettingsService.readWaterFailTime());
-      }
+    // Escenario 1: Bomba de llenado online, en marcha y sin falla de agua
+    // (flujo positivo confirmado por el supervisor hidráulico).
+    bool pumpFlowConfirmed = isPumpOnline && isPumpRunning && !isPumpFail;
 
-      if (waterFailTicks >= maxWaterFailTicks) {
-        DiagnosticsService::log("PROTECCION: Falta agua %u s. SOV1 OFF",
-                      tankSettingsService.readWaterFailTime());
-        tankStateService.update(
-            [&](TankState &state) {
-              state.cmdfill = false;
-              state.sov1On = false;
-              state.tkstate = TS_IDLE;
-              return StateUpdateResult::CHANGED;
-            },
-            "water_fail_protection");
-        waterFailTicks = 0;
-      }
-    } else {
-      // Flujo normal, llenado pasivo o maniobra de recirculación: inhibición
-      // activa, no se cierra la válvula:
+    if (isRecircActive || pumpFlowConfirmed) {
+      // Flujo confirmado por bomba o maniobra de recirculación: inhibir corte
       waterFailTicks = 0;
+      fillRefLevel = distCalc;
+    } else {
+      // Escenarios 2 y 3: Sin flujo confirmado por bomba (offline por falla de
+      // AC, detenida o con falla de agua). Validar respaldo por incremento real
+      // de nivel ultrasónico (>= +0.5%) para permitir trasvase desde techo/patio.
+      bool sensorRecent =
+          levelSensorFresh && (millis() - lastValidLevelMs < 20000UL);
+
+      if (sensorRecent && (distCalc >= fillRefLevel + FILL_MIN_LEVEL_RISE_PCT)) {
+        DiagnosticsService::log("LLENADO: Trasvase OK (+%.1f%% -> %.1f%%)",
+                                distCalc - fillRefLevel, distCalc);
+        fillRefLevel = distCalc;
+        waterFailTicks = 0;
+      } else {
+        waterFailTicks++;
+        uint16_t failWindowSeg = tankSettingsService.readWaterFailTime();
+        if (failWindowSeg < FILL_LEVEL_FALLBACK_MIN_SEG) {
+          failWindowSeg = FILL_LEVEL_FALLBACK_MIN_SEG;
+        }
+        uint32_t maxWaterFailTicks =
+            (uint32_t)failWindowSeg * 10; // Ticks de 100ms
+
+        // Alarma periódica cada 5 segundos:
+        if (waterFailTicks % 50 == 0) {
+          DiagnosticsService::log(
+              "ALARMA: Sin flujo(o=%d r=%d f=%d %.1f%%) %u/%us", isPumpOnline,
+              isPumpRunning, isPumpFail, distCalc, waterFailTicks / 10,
+              failWindowSeg);
+        }
+
+        if (waterFailTicks >= maxWaterFailTicks) {
+          const char *cutReason =
+              !isPumpOnline ? "Bomba offline (AC) sin alza nivel"
+              : isPumpFail  ? "Falla agua bomba sin alza nivel"
+                            : "Bomba detenida sin alza nivel";
+          DiagnosticsService::log("PROTECCION: %s (%us) SOV1 OFF", cutReason,
+                                  failWindowSeg);
+          setNvLastCutReason(cutReason);
+          tankStateService.update(
+              [&](TankState &state) {
+                state.cmdfill = false;
+                state.sov1On = false;
+                state.tkstate = TS_IDLE;
+                return StateUpdateResult::CHANGED;
+              },
+              "water_fail_protection");
+          waterFailTicks = 0;
+          fillSupervisionInit = false;
+        }
+      }
     }
 
     // Watchdog general de seguridad absoluta de llenado continuo (40 min máx
     // para proteger contra fugas):
     if (++fillWatchdogTicks >= FILL_MAX_TICKS) {
       DiagnosticsService::log("WATCHDOG: Llenado 40m excedido. SOV1 OFF");
+      setNvLastCutReason("Watchdog 40m excedido");
       tankStateService.update(
           [&](TankState &state) {
             state.cmdfill = false;
@@ -714,10 +762,12 @@ void IOMonitor(boolean forceUpdate) {
           },
           "watchdog");
       fillWatchdogTicks = 0;
+      fillSupervisionInit = false;
     }
   } else {
     waterFailTicks = 0;
     fillWatchdogTicks = 0;
+    fillSupervisionInit = false;
   }
 
   // Actualizar estado del backend de forma autónoma (independiente de WiFi).
@@ -885,10 +935,12 @@ void LevelMeasure() {
     SenState = SS_LEVEL;
 #else
     if (dataOK) {
-      distance = LBuff[1] * 256 + LBuff[2];
-      chksum = LBuff[0] + LBuff[1] + LBuff[2];
-      dataOK = ((chksum & 0xFF) == LBuff[3]);
-      distance = distance / 10;
+      uint16_t distanceMm =
+          ((uint16_t)(uint8_t)LBuff[1] << 8) | (uint8_t)LBuff[2];
+      chksum = (uint8_t)LBuff[0] + (uint8_t)LBuff[1] + (uint8_t)LBuff[2];
+      dataOK = ((chksum & 0xFF) == (uint8_t)LBuff[3]);
+      distance = distanceMm / 10;     // cm enteros (compatibilidad)
+      distanceCm = distanceMm / 10.0; // resolución en mm (0.1 cm)
       SenState = SS_LEVEL;
     } else {
       RestTime = 0;
@@ -899,18 +951,20 @@ void LevelMeasure() {
 
   // Medición de Nivel:
   case SS_LEVEL:
-    if ((distance != 0) && dataOK) { // Data valida?
+    if ((distanceCm > 0.0) && dataOK) { // Data valida?
       // Leer configuración de alturas de tanque:
       MaxLevel = tankSettingsService.readMax(); // Distancia de nivel máximo.
       MinLevel = tankSettingsService.readMin(); // Distancia de nivel mínimo.
 
       if (MinLevel > MaxLevel) {
-        double rawCalc = (MinLevel - distance) * 100.0 / (MinLevel - MaxLevel);
+        double rawCalc = (MinLevel - distanceCm) * 100.0 / (MinLevel - MaxLevel);
         if (rawCalc < 0.0)
           rawCalc = 0.0;
         if (rawCalc > 100.0)
           rawCalc = 100.0;
         distCalc = round(rawCalc * 10.0) / 10.0; // Redondear a 1 decimal
+        lastValidLevelMs = millis();
+        levelSensorFresh = true;
       }
     }
     RestTime = 0;
@@ -954,7 +1008,15 @@ void setup() {
 
   // Iniciar servicio de diagnóstico remoto web:
   diagnosticsService.begin();
-  DiagnosticsService::log("Boot ESP32 (reason %d)", (int)esp_reset_reason());
+  uint32_t bootCount = incrementNvBootCount();
+  String lastCut = getNvLastCutReason();
+#ifdef ESP32
+  DiagnosticsService::log("Boot #%lu ESP32 (reason %d)",
+                          (unsigned long)bootCount, (int)esp_reset_reason());
+#else
+  DiagnosticsService::log("Boot #%lu ESP8266", (unsigned long)bootCount);
+#endif
+  DiagnosticsService::log("Ultimo corte NV: %s", lastCut.c_str());
 
   // leer tiempo de operacion 100% abierto o cerrado en segundos.
   vsTimeSegFin = tankSettingsService.readVSOperTime();
@@ -964,6 +1026,18 @@ void setup() {
   // Manejador de cambios de estado del Sistema:
   update_handler_id_t myUpdateHandler =
       tankStateService.addUpdateHandler([&](const String &originId) {
+        static bool prevCmdFill = false;
+        bool curCmdFill = tankStateService.readCmdFill();
+        if (curCmdFill != prevCmdFill) {
+          DiagnosticsService::log("FILL %s (origen: %s)",
+                                  curCmdFill ? "ON" : "OFF", originId.c_str());
+          if (!curCmdFill && originId != "water_fail_protection" &&
+              originId != "watchdog" && originId != "tank") {
+            String reason = "Comando " + originId;
+            setNvLastCutReason(reason.c_str());
+          }
+          prevCmdFill = curCmdFill;
+        }
         // Si se ha cambiado algo desde la web....
         if (originId.startsWith("websocket")) {
           recircIndex = tankStateService.readRecIndex();
@@ -977,14 +1051,27 @@ void setup() {
   server.begin();
 
   // Comprobar si antes de falla de AC o reinicio el tanque estaba llenándose:
+  // Reabrir SOV1 de inmediato (si el tanque no está lleno por HLS) para que el
+  // PressControl mantenga o reactive la bomba; la protección de 60s en
+  // IOMonitor verificará flujo de bomba o alza de nivel (+0.5%).
   bool wasFilling = getNvFillingFlag();
   if (wasFilling) {
     bool isNormalLevel = digitalRead(tankStateService._pinHLS) ^
                          tankSettingsService.readHLS_InvFlag();
     if (isNormalLevel) {
-      DiagnosticsService::log("INICIO: Bandera NV activa, esperando Bomba...");
-      pendingNvFillRecovery = true;
-      nvRecoveryStartTime = millis();
+      DiagnosticsService::log("INICIO: NV activo -> Reanudando llenado (SOV1 ON)");
+      laststate_hls = true;
+      levelState = 1;
+      tankStateService.update(
+          [&](TankState &state) {
+            state.swhlvlOn = true;
+            state.levelstate = 1;
+            state.cmdfill = true;
+            state.sov1On = true;
+            state.tkstate = TS_FILL;
+            return StateUpdateResult::CHANGED;
+          },
+          "nv_boot_recovery");
     } else {
       DiagnosticsService::log("INICIO: Tanque lleno (HLS), anular reanudacion");
       setNvFillingFlag(false);
@@ -1001,10 +1088,6 @@ void loop() {
 
   // Sondeo asíncrono no bloqueante de la bomba de llenado (cada 3 s):
   pollPumpStatus();
-
-  // Validación diferida de reanudación de llenado tras reinicio (esperando a la
-  // bomba):
-  checkNvFillRecovery();
 
   // Temporizador autónomo de riego (100% backend, reloj real millis()):
   processIrrigationTimer();

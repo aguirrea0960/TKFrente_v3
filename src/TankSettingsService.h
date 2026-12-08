@@ -46,7 +46,7 @@
 #endif
 
 #ifndef FACTORY_WATER_FAIL_TIME
-#define FACTORY_WATER_FAIL_TIME 30
+#define FACTORY_WATER_FAIL_TIME 60
 #endif
 
 #define DEFAULT_STATE false
