@@ -1,7 +1,7 @@
 # Especificación y Estado de Arquitectura
 ## Proyecto: TKFrente_v3 (Control de Agua Potable v3.0)
 
-**Última Actualización**: 28 de Septiembre de 2026  
+**Última Actualización**: 8 de Diciembre de 2026  
 **Hardware Principal**: ESP32-S3 (`esp32-s3-devkitc-1`)  
 **Plataforma PlatformIO**: `espressif32 @6.11.0` (Arduino Core 2.0.17 / ESP-IDF v4.4)  
 **Entorno de Compilación**: `[env:esp32s3]` (PlatformIO)  
@@ -177,3 +177,25 @@ pio run -e envESP32_C3L-WiFi -t buildfs
    - Se eliminó el envoltorio `if (WiFi.isConnected())` alrededor de `tankStateService.update()` en `IOMonitor()`, garantizando que todas las protecciones locales (`SOV2`, `HLS`/`SOV1`, `MV01`) operen siempre incluso sin WiFi.
    - `TankState::read()` (HTTP/WS) y `TankState::haRead()` (MQTT) pasan a ser lectores puros sin efectos secundarios; `onIOUpdated()` se ejecuta únicamente en el backend (`update`, `haUpdate`, `onOutputsUpdated`).
    - Inicialización explícita de `cmdrieg`, `cmdRec50`, `cmdRec25`, `cmdRst` y `time_rem` en `TankStateService::begin()`.
+
+---
+
+## 9. Supervisión de Llenado 60s con Respaldo de Nivel, Inmunización MQTT QoS 0 y Diagnóstico NVS (Diciembre 2026)
+
+1. **Supervisión de Llenado en 3 Escenarios (Ventana Mínima 60 s + Respaldo `+0.5%`)**:
+   - **Principio hidráulico**: ningún tanque se llena por presión de la red pública; solo recibe agua desde la **bomba de llenado** o por **trasvase desde el techo / bomba del patio**.
+   - **Escenario 1 (Flujo confirmado por bomba)**: si `isPumpOnline && isPumpRunning && !isPumpFail` (o durante recirculación `isRecircActive`), se inhibe el corte (`waterFailTicks = 0`) y se actualiza el nivel de referencia `fillRefLevel = distCalc`.
+   - **Escenarios 2 y 3 (Sin flujo confirmado por bomba — offline por falla de AC/red, detenida o con falla)**: corre una ventana mínima de **60 segundos** (`FILL_LEVEL_FALLBACK_MIN_SEG = 60`, `FACTORY_WATER_FAIL_TIME = 60`).
+     - Si el sensor ultrasónico reporta una lectura fresca (`< 20 s`) con incremento **`>= +0.5%`** (`FILL_MIN_LEVEL_RISE_PCT = 0.5`), se confirma trasvase activo, se actualiza `fillRefLevel` y se reinicia `waterFailTicks = 0`.
+     - Si vence la ventana de 60 s sin flujo de bomba ni alza de `+0.5%`, se desenergiza `SOV1` y se registra el motivo exacto.
+   - **Resolución en milímetros (`LevelMeasure`)**: el cálculo de nivel usa `distanceCm = distanceMm / 10.0` (en lugar de truncar a cm enteros) para poder detectar incrementos reales de `0.5%` (~6 mm).
+2. **Backend como Única Fuente de Verdad — Inmunización MQTT (`MqttPubSub.h` y `TankStateService.h`)**:
+   - **Suscripción en `QoS = 0`**: se cambió `subscribe(_subTopic.c_str(), 2)` a `QoS = 0` para evitar colas de reentrega y handshakes QoS 2 en reconexiones al broker remoto (`165.22.145.161`).
+   - **Ignorar y purgar mensajes retenidos**: en `MqttSub::onMqttMessage()`, cualquier mensaje con `properties.retain == true` en `~/set` es ignorado y purgado del broker publicando un payload vacío retenido (`""`), evitando que comandos viejos cancelen el llenado al arrancar o reconectar MQTT.
+   - **Protección contra payloads parciales (`TankState::update` y `TankState::haUpdate`)**: se validan todas las claves con `root.containsKey(...)` antes de modificar comandos, corrigiendo el bug de ArduinoJson v6 donde una clave ausente en MQTT se convertía en `"null"` y apagaba `cmd_fill`.
+3. **Reanudación Inmediata de Llenado tras Reset (`setup()` en `src/main.cpp`)**:
+   - Si la bandera NVS `tk_nv/filling` está activa y el sensor `HLS` indica nivel normal, el backend reabre `SOV1` de inmediato al arrancar (`originId = "nv_boot_recovery"`) sin esperar 20 s al enlace WiFi, evitando el interbloqueo donde el cierre temporal de `SOV1` hacía que el PressControl detuviera la bomba. La supervisión de 60 s en `IOMonitor()` protege automáticamente si no hay flujo ni alza de nivel.
+4. **Anti-bloqueo HTTP y Diagnóstico Persistente (RAM + NVS)**:
+   - Se añadió `http.setConnectTimeout(400)` en `pollPumpStatus()` para evitar congelamientos de `loop()` y caídas de la interfaz web cuando la bomba pierde AC.
+   - `DiagnosticsService` registra transiciones de la bomba (`Bomba: on=.. run=.. fail=.. (http=..)`), cambios de `cmd_fill` con su `originId`, disparos de `HLS`, y persiste en NVS (`tk_nv`) el contador de reinicios (`boots`) y el último motivo de corte (`last_cut`).
+
