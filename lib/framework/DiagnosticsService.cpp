@@ -3,6 +3,9 @@
 #ifdef ESP32
 #include <WiFi.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+static portMUX_TYPE diagMux = portMUX_INITIALIZER_UNLOCKED;
 #elif defined(ESP8266)
 #include <ESP8266WiFi.h>
 #endif
@@ -21,18 +24,28 @@ void DiagnosticsService::begin() {
 }
 
 void DiagnosticsService::log(const char *fmt, ...) {
-  DiagLogEntry &entry = diagLogs[diagHead];
-  entry.t = millis() / 1000;
-
+  char tmpMsg[DIAG_MSG_LEN];
   va_list args;
   va_start(args, fmt);
-  vsnprintf(entry.msg, DIAG_MSG_LEN, fmt, args);
+  vsnprintf(tmpMsg, DIAG_MSG_LEN, fmt, args);
   va_end(args);
+
+  uint32_t nowSec = millis() / 1000;
+
+#ifdef ESP32
+  portENTER_CRITICAL(&diagMux);
+#endif
+  DiagLogEntry &entry = diagLogs[diagHead];
+  entry.t = nowSec;
+  memcpy(entry.msg, tmpMsg, DIAG_MSG_LEN);
 
   diagHead = (diagHead + 1) % DIAG_LOG_MAX;
   if (diagCount < DIAG_LOG_MAX) {
     diagCount++;
   }
+#ifdef ESP32
+  portEXIT_CRITICAL(&diagMux);
+#endif
 }
 
 #ifdef ESP32
@@ -101,12 +114,24 @@ void DiagnosticsService::handleDiagnostics(AsyncWebServerRequest *request) {
   root["wifi_ip"] = WiFi.localIP().toString();
 
   JsonArray logsArray = root.createNestedArray("logs");
+  DiagLogEntry snapshot[DIAG_LOG_MAX];
+  uint8_t snapCount = 0;
+#ifdef ESP32
+  portENTER_CRITICAL(&diagMux);
+#endif
   int startIdx = (diagCount == DIAG_LOG_MAX) ? diagHead : 0;
-  for (int i = 0; i < diagCount; i++) {
+  snapCount = diagCount;
+  for (int i = 0; i < snapCount; i++) {
     int idx = (startIdx + i) % DIAG_LOG_MAX;
+    snapshot[i] = diagLogs[idx];
+  }
+#ifdef ESP32
+  portEXIT_CRITICAL(&diagMux);
+#endif
+  for (int i = 0; i < snapCount; i++) {
     JsonObject obj = logsArray.createNestedObject();
-    obj["t"] = diagLogs[idx].t;
-    obj["msg"] = diagLogs[idx].msg;
+    obj["t"] = snapshot[i].t;
+    obj["msg"] = snapshot[i].msg;
   }
 
   response->setLength();

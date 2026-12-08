@@ -110,9 +110,12 @@ class WebSocketTx : virtual public WebSocketConnector<T> {
                          uint8_t* data,
                          size_t len) {
     if (type == WS_EVT_CONNECT) {
+      WebSocketConnector<T>::_webSocket.cleanupClients();
       // when a client connects, we transmit it's id and the current payload
       transmitId(client);
       transmitData(client, WEB_SOCKET_ORIGIN);
+    } else if (type == WS_EVT_DISCONNECT) {
+      WebSocketConnector<T>::_webSocket.cleanupClients();
     }
   }
 
@@ -199,7 +202,7 @@ class WebSocketRx : virtual public WebSocketConnector<T> {
       if (info->final && info->index == 0 && info->len == len) {
         if (info->opcode == WS_TEXT) {
           DynamicJsonDocument jsonDocument = DynamicJsonDocument(WebSocketConnector<T>::_bufferSize);
-          DeserializationError error = deserializeJson(jsonDocument, (char*)data);
+          DeserializationError error = deserializeJson(jsonDocument, (const char*)data, len);
           if (!error && jsonDocument.is<JsonObject>()) {
             JsonObject jsonObject = jsonDocument.as<JsonObject>();
             WebSocketConnector<T>::_statefulService->update(

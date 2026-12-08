@@ -224,9 +224,9 @@ public:
 
   // Actualizar data de estado hacia el broker MQTT (solo lectura del backend):
   static void haRead(TankState &actualstate, JsonObject &root) {
-    char levelStr[8] = "\0";
+    char levelStr[12] = "\0";
 
-    sprintf(levelStr, "%5.2f", actualstate.Level);
+    snprintf(levelStr, sizeof(levelStr), "%5.2f", actualstate.Level);
     root["sov1_on"] = actualstate.sov1On ? ON_STATE : OFF_STATE;
     root["sov2_on"] = actualstate.sov2On ? ON_STATE : OFF_STATE;
     root["hl_on"] = !actualstate.swhlvlOn ? ON_STATE : OFF_STATE;

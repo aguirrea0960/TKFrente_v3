@@ -10,59 +10,92 @@
 #include <DiagnosticsService.h>
 
 #if defined(ESP32)
-Preferences nvPrefs;
+// Caché en RAM de los valores NVS: se cargan una sola vez al arrancar y solo
+// se accede a flash/NVS cuando hay un cambio real en el parámetro.
+static bool nvCacheLoaded = false;
+static bool nvFillingCache = false;
+static String nvLastCutCache = "Ninguno";
+
+void initNvCache() {
+  if (nvCacheLoaded)
+    return;
+  Preferences prefs;
+  if (prefs.begin("tk_nv", true)) {
+    nvFillingCache = prefs.getBool("filling", false);
+    nvLastCutCache = prefs.getString("last_cut", "Ninguno");
+    prefs.end();
+  }
+  nvCacheLoaded = true;
+}
 
 void setNvFillingFlag(bool active) {
-  if (nvPrefs.begin("tk_nv", false)) {
-    if (nvPrefs.getBool("filling", false) != active) {
-      nvPrefs.putBool("filling", active);
-      DiagnosticsService::log("NV: Llenado %s", active ? "ACTIVO" : "INACTIVO");
-    }
-    nvPrefs.end();
+  initNvCache();
+  if (nvFillingCache == active) {
+    return; // Sin cambios: no tocar NVS/flash
+  }
+  Preferences prefs;
+  if (prefs.begin("tk_nv", false)) {
+    prefs.putBool("filling", active);
+    prefs.end();
+    nvFillingCache = active;
+    DiagnosticsService::log("NV: Llenado %s", active ? "ACTIVO" : "INACTIVO");
   }
 }
 
 bool getNvFillingFlag() {
-  bool val = false;
-  if (nvPrefs.begin("tk_nv", true)) {
-    val = nvPrefs.getBool("filling", false);
-    nvPrefs.end();
-  }
-  return val;
+  initNvCache();
+  return nvFillingCache;
 }
 
 uint32_t incrementNvBootCount() {
   uint32_t cnt = 0;
-  if (nvPrefs.begin("tk_nv", false)) {
-    cnt = nvPrefs.getUInt("boots", 0) + 1;
-    nvPrefs.putUInt("boots", cnt);
-    nvPrefs.end();
+  Preferences prefs;
+  if (prefs.begin("tk_nv", false)) {
+    cnt = prefs.getUInt("boots", 0) + 1;
+    prefs.putUInt("boots", cnt);
+    prefs.end();
   }
   return cnt;
 }
 
 void setNvLastCutReason(const char *reason) {
-  if (nvPrefs.begin("tk_nv", false)) {
-    nvPrefs.putString("last_cut", reason);
-    nvPrefs.end();
+  if (!reason)
+    return;
+  initNvCache();
+  if (nvLastCutCache.equals(reason)) {
+    return; // Sin cambios: no tocar NVS/flash
+  }
+  Preferences prefs;
+  if (prefs.begin("tk_nv", false)) {
+    prefs.putString("last_cut", reason);
+    prefs.end();
+    nvLastCutCache = reason;
   }
 }
 
 String getNvLastCutReason() {
-  String val = "Ninguno";
-  if (nvPrefs.begin("tk_nv", true)) {
-    val = nvPrefs.getString("last_cut", "Ninguno");
-    nvPrefs.end();
-  }
-  return val;
+  initNvCache();
+  return nvLastCutCache;
 }
 #else
+void initNvCache() {}
 void setNvFillingFlag(bool active) {}
 bool getNvFillingFlag() { return false; }
 uint32_t incrementNvBootCount() { return 0; }
 void setNvLastCutReason(const char *reason) {}
 String getNvLastCutReason() { return "N/A"; }
 #endif
+
+// Cola diferida para escribir motivo de corte en NVS desde loop() (nunca desde
+// tareas AsyncTCP/WebSocket/MQTT para evitar stack overflow o panic de NVS):
+volatile bool pendingNvCutWrite = false;
+char pendingNvCutBuf[48] = {0};
+
+void queueNvLastCutReason(const char *reason) {
+  snprintf(pendingNvCutBuf, sizeof(pendingNvCutBuf), "%s",
+           reason ? reason : "Desconocido");
+  pendingNvCutWrite = true;
+}
 
 // SoftwareSerial is only needed on ESP8266
 #ifndef ESP32
@@ -855,37 +888,25 @@ void IOMonitor(boolean forceUpdate) {
 
 // Message reading from sensor using RS232/RS485:
 bool GetSensorData() {
-  // incomming data?
-  if (sensor.available() >
-      0) { // enter "receiving" state if something is waiting to be read()
+  if (sensor.available() > 0) {
+    RxIdx = 0;
+    lastCharTime = millis();
 
-    LBuff[RxIdx++] = sensor.read(); // read first char
-
-    lastCharTime = millis(); // timer start
-
-    while ((sensor.available() > 0) ||
-           ((millis() - lastCharTime < eotTimeoutMs) &&
-            (RxIdx < MAX_BUFFER_SIZE))) {
+    while ((RxIdx < MAX_BUFFER_SIZE - 1) &&
+           ((sensor.available() > 0) ||
+            (millis() - lastCharTime < eotTimeoutMs))) {
       if (sensor.available() > 0) {
         LBuff[RxIdx++] = sensor.read();
-        lastCharTime = millis(); // timer restart
+        lastCharTime = millis();
       }
     }
 
-    // exit from "receiving" state due to:
-    // - timeout (proper eot marker)
-    // - buffer full condition (TODO: should be reported as an error)
+    // Drenar cualquier byte sobrante para evitar desbordamiento de LBuff
+    while (sensor.available() > 0) {
+      sensor.read();
+    }
 
-    // "close" buffer
     LBuff[RxIdx] = 0;
-
-    // AddLog(LOG_LEVEL_INFO,PSTR("LBuff: %s"),LBuff);
-
-    // Pasar al String para procesar...
-    // SensorMsg = LBuff;
-
-    // convertir todo en mayusculas...
-    // SensorMsg.toUpperCase();
     RxIdx = 0;
     return true;
   }
@@ -1034,7 +1055,7 @@ void setup() {
           if (!curCmdFill && originId != "water_fail_protection" &&
               originId != "watchdog" && originId != "tank") {
             String reason = "Comando " + originId;
-            setNvLastCutReason(reason.c_str());
+            queueNvLastCutReason(reason.c_str());
           }
           prevCmdFill = curCmdFill;
         }
@@ -1085,6 +1106,12 @@ void setup() {
 void loop() {
   // run the framework's loop function
   esp8266React.loop();
+
+  // Escritura diferida y segura en NVS desde loop() (nunca en AsyncTCP):
+  if (pendingNvCutWrite) {
+    pendingNvCutWrite = false;
+    setNvLastCutReason(pendingNvCutBuf);
+  }
 
   // Sondeo asíncrono no bloqueante de la bomba de llenado (cada 3 s):
   pollPumpStatus();

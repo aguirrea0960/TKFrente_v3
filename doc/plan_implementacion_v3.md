@@ -198,4 +198,9 @@ pio run -e envESP32_C3L-WiFi -t buildfs
 4. **Anti-bloqueo HTTP y Diagnóstico Persistente (RAM + NVS)**:
    - Se añadió `http.setConnectTimeout(400)` en `pollPumpStatus()` para evitar congelamientos de `loop()` y caídas de la interfaz web cuando la bomba pierde AC.
    - `DiagnosticsService` registra transiciones de la bomba (`Bomba: on=.. run=.. fail=.. (http=..)`), cambios de `cmd_fill` con su `originId`, disparos de `HLS`, y persiste en NVS (`tk_nv`) el contador de reinicios (`boots`) y el último motivo de corte (`last_cut`).
+   - **Caché en RAM para NVS (`initNvCache`)**: `filling` y `last_cut` se cargan desde NVS una sola vez al arrancar; todas las lecturas en ejecución usan RAM y solo se abre/escribe NVS cuando existe un cambio real (y siempre desde `loop()` vía cola diferida `queueNvLastCutReason`, nunca desde `AsyncTCP`).
+5. **Endurecimiento Anti-Panic (`ESP_RST_PANIC` / Código de reset 4)**:
+   - **Buffer overflow UART (`GetSensorData`)**: límite estricto `RxIdx < MAX_BUFFER_SIZE - 1` con drenaje seguro de bytes excedentes antes de terminar `LBuff` con `\0`.
+   - **Sección crítica en `DiagnosticsService`**: protección con `portMUX_TYPE` (`portENTER_CRITICAL` / `portEXIT_CRITICAL`) y snapshot seguro del ring buffer frente a accesos concurrentes (`loop()`, `WiFi.onEvent`, `AsyncMqttClient`, `AsyncWebServer`).
+   - **WebSocket seguro (`WebSocketTxRx.h`)**: `deserializeJson` recibe explícitamente `len` (`(const char*)data, len`) y se ejecuta `cleanupClients()` al conectar/desconectar; `TankState::haRead` usa `snprintf` con buffer seguro.
 
